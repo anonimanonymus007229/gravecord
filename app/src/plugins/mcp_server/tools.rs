@@ -882,18 +882,37 @@ fn req_str(args: &Value, key: &str) -> Result<String, String> {
         .ok_or_else(|| format!("missing required string argument: {key}"))
 }
 
+fn resolve_id_arg<'a>(args: &'a Value, key: &str) -> Option<&'a Value> {
+    match args.get(key) {
+        Some(v) if !v.is_null() => Some(v),
+        _ if key == "guild_id" => args.get("server_id").filter(|v| !v.is_null()),
+        _ => None,
+    }
+}
+
 fn req_id(args: &Value, key: &str) -> Result<u64, String> {
-    if let Some(n) = args.get(key).and_then(Value::as_u64) {
+    let val = resolve_id_arg(args, key).ok_or_else(|| {
+        if key == "guild_id" {
+            "missing required string argument: guild_id (alias: server_id)".to_owned()
+        } else {
+            format!("missing required string argument: {key}")
+        }
+    })?;
+    if let Some(n) = val.as_u64() {
         return Ok(n);
     }
-    let s = req_str(args, key)?;
+    let s = val
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| format!("invalid snowflake ID for {key}"))?;
     s.parse::<u64>()
         .map_err(|_| format!("invalid snowflake ID for {key}: {s}"))
 }
 
 fn opt_id(args: &Value, key: &str) -> Result<Option<u64>, String> {
-    match args.get(key) {
-        None | Some(Value::Null) => Ok(None),
+    match resolve_id_arg(args, key) {
+        None => Ok(None),
         Some(Value::Number(n)) => n
             .as_u64()
             .map(Some)
@@ -910,6 +929,147 @@ fn opt_id(args: &Value, key: &str) -> Result<Option<u64>, String> {
             }
         }
         _ => Err(format!("invalid ID type for {key}")),
+    }
+}
+
+fn wants_compact(args: &Value) -> bool {
+    args.get("compact").and_then(Value::as_bool).unwrap_or(true)
+}
+
+fn compact_server(g: &Value) -> Value {
+    json!({
+        "id": g["id"],
+        "name": g["name"],
+        "owner": g["owner"],
+        "approximate_member_count": g["approximate_member_count"],
+        "approximate_presence_count": g["approximate_presence_count"],
+        "permissions": g["permissions"],
+    })
+}
+
+fn compact_server_detail(g: &Value) -> Value {
+    json!({
+        "id": g["id"],
+        "name": g["name"],
+        "description": g["description"],
+        "owner_id": g["owner_id"],
+        "approximate_member_count": g["approximate_member_count"],
+        "approximate_presence_count": g["approximate_presence_count"],
+        "premium_tier": g["premium_tier"],
+        "premium_subscription_count": g["premium_subscription_count"],
+        "verification_level": g["verification_level"],
+        "nsfw_level": g["nsfw_level"],
+        "role_count": g["roles"].as_array().map(Vec::len),
+        "emoji_count": g["emojis"].as_array().map(Vec::len),
+        "vanity_url_code": g["vanity_url_code"],
+        "features": g["features"],
+    })
+}
+
+fn compact_channel(c: &Value) -> Value {
+    let mut obj = Map::new();
+    obj.insert("id".to_owned(), c["id"].clone());
+    obj.insert("name".to_owned(), c["name"].clone());
+    obj.insert("type".to_owned(), c["type"].clone());
+    obj.insert("position".to_owned(), c["position"].clone());
+    if !c["parent_id"].is_null() {
+        obj.insert("parent_id".to_owned(), c["parent_id"].clone());
+    }
+    if let Some(topic) = c["topic"].as_str()
+        && !topic.is_empty()
+    {
+        obj.insert("topic".to_owned(), Value::String(topic.to_owned()));
+    }
+    if c["nsfw"].as_bool() == Some(true) {
+        obj.insert("nsfw".to_owned(), Value::Bool(true));
+    }
+    if let Some(slow) = c["rate_limit_per_user"].as_u64()
+        && slow > 0
+    {
+        obj.insert("rate_limit_per_user".to_owned(), json!(slow));
+    }
+    Value::Object(obj)
+}
+
+fn compact_dm(ch: &Value) -> Value {
+    let recipients: Vec<Value> = ch["recipients"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|u| {
+            json!({
+                "id": u["id"],
+                "username": u["username"],
+                "global_name": u["global_name"],
+                "bot": u["bot"],
+            })
+        })
+        .collect();
+    json!({
+        "id": ch["id"],
+        "type": ch["type"],
+        "name": ch["name"],
+        "last_message_id": ch["last_message_id"],
+        "recipients": recipients,
+    })
+}
+
+fn compact_message(m: &Value) -> Value {
+    let mut obj = Map::new();
+    obj.insert("id".to_owned(), m["id"].clone());
+    obj.insert("timestamp".to_owned(), m["timestamp"].clone());
+    obj.insert(
+        "author".to_owned(),
+        json!({
+            "id": m["author"]["id"],
+            "username": m["author"]["username"],
+            "bot": m["author"]["bot"],
+        }),
+    );
+    obj.insert("content".to_owned(), m["content"].clone());
+    if let Some(atts) = m["attachments"].as_array()
+        && !atts.is_empty()
+    {
+        let compact_atts: Vec<Value> = atts
+            .iter()
+            .map(|a| json!({ "id": a["id"], "filename": a["filename"], "url": a["url"] }))
+            .collect();
+        obj.insert("attachments".to_owned(), Value::Array(compact_atts));
+    }
+    if let Some(embeds) = m["embeds"].as_array()
+        && !embeds.is_empty()
+    {
+        let compact_embeds: Vec<Value> = embeds
+            .iter()
+            .map(|e| {
+                json!({
+                    "title": e["title"],
+                    "description": e["description"],
+                    "url": e["url"],
+                })
+            })
+            .collect();
+        obj.insert("embeds".to_owned(), Value::Array(compact_embeds));
+    }
+    if let Some(ref_id) = m["message_reference"]["message_id"].as_str() {
+        obj.insert("reply_to".to_owned(), Value::String(ref_id.to_owned()));
+    }
+    if let Some(edited) = m["edited_timestamp"].as_str() {
+        obj.insert("edited_timestamp".to_owned(), Value::String(edited.to_owned()));
+    }
+    if m["pinned"].as_bool() == Some(true) {
+        obj.insert("pinned".to_owned(), Value::Bool(true));
+    }
+    Value::Object(obj)
+}
+
+fn format_get_user_error(user_id: u64, err: String) -> String {
+    if err.contains("404") || err.contains("Not Found") || err.contains("Unknown User") {
+        format!(
+            "{err}. Note: {user_id} may be a DM channel ID rather than a user ID — use list_dms to look up the recipient's user ID, or get_member for server members."
+        )
+    } else {
+        err
     }
 }
 
@@ -1491,14 +1651,21 @@ fn schema_list_servers() -> Value {
     obj_schema(
         json!({
             "limit": { "type": "integer", "minimum": 1, "maximum": 200 },
-            "with_counts": { "type": "boolean" }
+            "with_counts": { "type": "boolean" },
+            "compact": { "type": "boolean", "default": true, "description": "Return slim summaries (false for raw Discord objects)." }
         }),
         &[],
     )
 }
 
 fn schema_guild_id() -> Value {
-    obj_schema(json!({ "guild_id": { "type": "string" } }), &["guild_id"])
+    obj_schema(
+        json!({
+            "guild_id": { "type": "string", "description": "Discord server/guild ID (alias: server_id)." },
+            "compact": { "type": "boolean", "default": true, "description": "Return slim summaries where applicable (false for raw Discord objects)." }
+        }),
+        &["guild_id"],
+    )
 }
 
 fn schema_channel_id() -> Value {
@@ -1668,7 +1835,8 @@ fn schema_read_messages() -> Value {
             "offset": { "type": "integer", "minimum": 0, "default": 0 },
             "before": { "type": "string" },
             "after": { "type": "string" },
-            "around": { "type": "string" }
+            "around": { "type": "string" },
+            "compact": { "type": "boolean", "default": true, "description": "Return slim message objects (false for raw Discord objects)." }
         }),
         &["channel_id"],
     )
@@ -2226,6 +2394,7 @@ fn schema_remove_channel_permission() -> Value {
 
 fn handle_list_servers(ctx: ToolCtx, args: Value) -> BoxToolFuture {
     Box::pin(async move {
+        let compact = wants_compact(&args);
         let mut params = Vec::new();
         if let Some(limit) = args.get("limit").and_then(Value::as_u64) {
             params.push(format!("limit={}", limit.clamp(1, 200)));
@@ -2238,20 +2407,31 @@ fn handle_list_servers(ctx: ToolCtx, args: Value) -> BoxToolFuture {
         } else {
             format!("/users/@me/guilds?{}", params.join("&"))
         };
-        rest(&ctx, Method::GET, &route, None).await
+        let resp = rest(&ctx, Method::GET, &route, None).await?;
+        if compact && let Some(arr) = resp.as_array() {
+            let items: Vec<Value> = arr.iter().map(compact_server).collect();
+            return Ok(json!({ "servers": items, "count": items.len() }));
+        }
+        Ok(resp)
     })
 }
 
 fn handle_get_server(ctx: ToolCtx, args: Value) -> BoxToolFuture {
     Box::pin(async move {
+        let compact = wants_compact(&args);
         let guild_id = req_id(&args, "guild_id")?;
-        rest(
+        let resp = rest(
             &ctx,
             Method::GET,
             &format!("/guilds/{guild_id}?with_counts=true"),
             None,
         )
-        .await
+        .await?;
+        Ok(if compact {
+            compact_server_detail(&resp)
+        } else {
+            resp
+        })
     })
 }
 
@@ -2348,10 +2528,15 @@ fn handle_rename_guild_folder(ctx: ToolCtx, args: Value) -> BoxToolFuture {
 
 fn handle_list_channels(ctx: ToolCtx, args: Value) -> BoxToolFuture {
     Box::pin(async move {
+        let compact = wants_compact(&args);
         let guild_id = req_id(&args, "guild_id")?;
         let mut channels = rest(&ctx, Method::GET, &format!("/guilds/{guild_id}/channels"), None).await?;
         if let Some(arr) = channels.as_array_mut() {
             arr.sort_by_key(|c| c["position"].as_i64().unwrap_or(0));
+            if compact {
+                let items: Vec<Value> = arr.iter().map(compact_channel).collect();
+                return Ok(json!({ "channels": items, "count": items.len() }));
+            }
         }
         Ok(channels)
     })
@@ -2516,8 +2701,16 @@ fn handle_delete_category(ctx: ToolCtx, args: Value) -> BoxToolFuture {
     })
 }
 
-fn handle_list_dms(ctx: ToolCtx, _args: Value) -> BoxToolFuture {
-    Box::pin(async move { rest(&ctx, Method::GET, "/users/@me/channels", None).await })
+fn handle_list_dms(ctx: ToolCtx, args: Value) -> BoxToolFuture {
+    Box::pin(async move {
+        let compact = wants_compact(&args);
+        let resp = rest(&ctx, Method::GET, "/users/@me/channels", None).await?;
+        if compact && let Some(arr) = resp.as_array() {
+            let items: Vec<Value> = arr.iter().map(compact_dm).collect();
+            return Ok(json!({ "dms": items, "count": items.len() }));
+        }
+        Ok(resp)
+    })
 }
 
 fn discord_snowflake(millis: i64) -> u64 {
@@ -2808,6 +3001,7 @@ fn handle_create_thread(ctx: ToolCtx, args: Value) -> BoxToolFuture {
 
 fn handle_read_messages(ctx: ToolCtx, args: Value) -> BoxToolFuture {
     Box::pin(async move {
+        let compact = wants_compact(&args);
         let channel_id = req_id(&args, "channel_id")?;
         let amount = args
             .get("amount")
@@ -2838,7 +3032,14 @@ fn handle_read_messages(ctx: ToolCtx, args: Value) -> BoxToolFuture {
                 None,
             )
             .await?;
-            return Ok(json!({ "messages": msgs }));
+            let out = if compact {
+                msgs.as_array()
+                    .map(|arr| Value::Array(arr.iter().map(compact_message).collect()))
+                    .unwrap_or(msgs)
+            } else {
+                msgs
+            };
+            return Ok(json!({ "messages": out }));
         }
 
         let target = offset + amount;
@@ -2871,7 +3072,12 @@ fn handle_read_messages(ctx: ToolCtx, args: Value) -> BoxToolFuture {
                 break;
             }
         }
-        let sliced: Vec<Value> = collected.into_iter().skip(offset).take(amount).collect();
+        let sliced: Vec<Value> = collected
+            .into_iter()
+            .skip(offset)
+            .take(amount)
+            .map(|m| if compact { compact_message(&m) } else { m })
+            .collect();
         Ok(json!({
             "messages": sliced,
             "count": sliced.len(),
@@ -3721,7 +3927,9 @@ fn handle_unblock_user(ctx: ToolCtx, args: Value) -> BoxToolFuture {
 fn handle_get_user(ctx: ToolCtx, args: Value) -> BoxToolFuture {
     Box::pin(async move {
         let user_id = req_id(&args, "user_id")?;
-        rest(&ctx, Method::GET, &format!("/users/{user_id}"), None).await
+        rest(&ctx, Method::GET, &format!("/users/{user_id}"), None)
+            .await
+            .map_err(|e| format_get_user_error(user_id, e))
     })
 }
 
@@ -4500,5 +4708,45 @@ mod tests {
             assert!(route.contains(expected), "missing {expected} in {route}");
         }
         assert!(date_to_snowflake("2026-05-10", true).unwrap() > date_to_snowflake("2026-05-10", false).unwrap());
+    }
+
+    #[test]
+    fn server_id_alias_and_compact_payloads_and_404_hint() {
+        assert_eq!(req_id(&json!({ "server_id": "999" }), "guild_id").unwrap(), 999);
+        assert_eq!(opt_id(&json!({ "server_id": "888" }), "guild_id").unwrap(), Some(888));
+        assert_eq!(req_id(&json!({ "guild_id": "111", "server_id": "222" }), "guild_id").unwrap(), 111);
+        assert!(wants_compact(&json!({})));
+        assert!(!wants_compact(&json!({ "compact": false })));
+
+        let ch = compact_channel(&json!({
+            "id": "1",
+            "name": "general",
+            "type": 0,
+            "position": 2,
+            "parent_id": "9",
+            "topic": "",
+            "nsfw": false,
+            "rate_limit_per_user": 0,
+            "permission_overwrites": [{ "id": "huge" }]
+        }));
+        assert!(ch.get("permission_overwrites").is_none());
+        assert!(ch.get("topic").is_none());
+        assert!(ch.get("nsfw").is_none());
+
+        let msg = compact_message(&json!({
+            "id": "42",
+            "timestamp": "2026-01-01T00:00:00Z",
+            "author": { "id": "7", "username": "alice", "avatar": "hash", "bot": false },
+            "content": "hi",
+            "attachments": [],
+            "embeds": [],
+            "components": [{ "big": true }]
+        }));
+        assert!(msg.get("components").is_none());
+        assert!(msg["author"].get("avatar").is_none());
+
+        let hint = format_get_user_error(909463607564185621, "Discord API error: 404 Not Found".to_owned());
+        assert!(hint.contains("list_dms"));
+        assert!(hint.contains("DM channel ID"));
     }
 }
